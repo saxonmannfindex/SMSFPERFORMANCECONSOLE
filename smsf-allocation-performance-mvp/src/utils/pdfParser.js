@@ -16,7 +16,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
 /**
  * Extract all text from a PDF file
  * @param {File|ArrayBuffer} input - PDF file or ArrayBuffer
- * @returns {Promise<{pages: Array<{pageNumber: number, lines: string[], rawText: string}>, fullText: string}>}
+ * @returns {Promise<{pages: Array<{pageNumber: number, lines: string[], lineItems: Array<{text: string, y: number, items: Array<{text: string, x: number, y: number}>}>, rawText: string}>, fullText: string}>}
  */
 export async function extractTextFromPDF(input) {
   try {
@@ -62,6 +62,7 @@ export async function extractTextFromPDF(input) {
 
       // Group items into lines based on Y position
       const lines = [];
+      const lineItems = []; // Coordinate-aware line structure for downstream parsing
       let currentLine = [];
       let lastY = null;
 
@@ -70,6 +71,12 @@ export async function extractTextFromPDF(input) {
         if (lastY !== null && Math.abs(lastY - item.y) > 5) {
           if (currentLine.length > 0) {
             lines.push(currentLine.map(i => i.text).join(' '));
+            // Store items with their coordinates for downstream coordinate-aware parsing
+            lineItems.push({
+              text: currentLine.map(i => i.text).join(' '),
+              y: currentLine[0].y,
+              items: currentLine.map(i => ({ text: i.text, x: i.x, y: i.y })),
+            });
           }
           currentLine = [];
         }
@@ -80,6 +87,11 @@ export async function extractTextFromPDF(input) {
       // Don't forget the last line
       if (currentLine.length > 0) {
         lines.push(currentLine.map(i => i.text).join(' '));
+        lineItems.push({
+          text: currentLine.map(i => i.text).join(' '),
+          y: currentLine[0].y,
+          items: currentLine.map(i => ({ text: i.text, x: i.x, y: i.y })),
+        });
       }
 
       const pageText = lines.join('\n');
@@ -87,6 +99,7 @@ export async function extractTextFromPDF(input) {
       pages.push({
         pageNumber: pageNum,
         lines,
+        lineItems, // Expose coordinate-aware structure for parsers that need it
         rawText: pageText,
       });
 

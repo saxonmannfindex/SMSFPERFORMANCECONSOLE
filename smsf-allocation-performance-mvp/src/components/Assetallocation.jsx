@@ -1,8 +1,8 @@
 /**
  * AssetAllocation Component
  * 
- * Presentation-grade asset allocation display
- * Visual bars and clean data presentation
+ * Presentation-grade asset allocation display with pie chart
+ * Visual pie chart with percentage labels and legend
  */
 export default function AssetAllocation({ fund }) {
   if (!fund?.assetAllocation?.assetClasses) {
@@ -28,7 +28,7 @@ export default function AssetAllocation({ fund }) {
     );
   }
 
-  const { assetClasses, totalValue, asAtDate } = fund.assetAllocation;
+  const { assetClasses, totalValue, asAtDate, warning, parsingMethod } = fund.assetAllocation;
   
   // Calculate percentages if not provided
   const classesWithPercent = assetClasses.map(ac => ({
@@ -36,20 +36,23 @@ export default function AssetAllocation({ fund }) {
     calculatedPercent: totalValue > 0 ? (ac.value / totalValue) * 100 : 0
   })).sort((a, b) => b.value - a.value);
 
-  // Color palette for asset classes
+  // Color palette for asset classes (hex colors for SVG)
   const colorMap = {
-    'Australian Equities': { bg: 'bg-blue-500', light: 'bg-blue-50', text: 'text-blue-600' },
-    'International Equities': { bg: 'bg-indigo-500', light: 'bg-indigo-50', text: 'text-indigo-600' },
-    'Australian Fixed Interest': { bg: 'bg-emerald-500', light: 'bg-emerald-50', text: 'text-emerald-600' },
-    'International Fixed Interest': { bg: 'bg-teal-500', light: 'bg-teal-50', text: 'text-teal-600' },
-    'Cash': { bg: 'bg-slate-400', light: 'bg-slate-50', text: 'text-slate-600' },
-    'Listed Property': { bg: 'bg-amber-500', light: 'bg-amber-50', text: 'text-amber-600' },
-    'Other': { bg: 'bg-gray-400', light: 'bg-gray-50', text: 'text-gray-600' },
-    'Unknown': { bg: 'bg-gray-300', light: 'bg-gray-50', text: 'text-gray-500' },
+    'Australian Equities': '#3b5998',
+    'Australian Fixed Interest': '#8b9dc3',
+    'Cash': '#f7c948',
+    'Direct Property': '#10b981',
+    'International Equities': '#6b8e23',
+    'International Fixed Interest': '#4a90a4',
+    'Listed Property': '#d946ef',
+    'Other': '#6b7280',
+    'Unknown': '#9ca3af',
+    'Foreign Cash': '#fbbf24',
+    'Mortgages': '#78716c'
   };
 
   const getColor = (name) => {
-    return colorMap[name] || { bg: 'bg-gray-400', light: 'bg-gray-50', text: 'text-gray-600' };
+    return colorMap[name] || '#9ca3af';
   };
 
   const formatCurrency = (value) => {
@@ -57,16 +60,130 @@ export default function AssetAllocation({ fund }) {
     return new Intl.NumberFormat('en-AU', {
       style: 'currency',
       currency: 'AUD',
-      minimumFractionDigits: 0,
-      maximumFractionDigits: 0,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
     }).format(value);
   };
 
-  // Get max value for scaling bars
-  const maxValue = Math.max(...classesWithPercent.map(c => c.value));
+  // Calculate pie chart segments
+  const pieSegments = [];
+  let cumulativePercent = 0;
+  
+  classesWithPercent.forEach((ac, index) => {
+    const startAngle = cumulativePercent * 3.6; // Convert percentage to degrees
+    const endAngle = (cumulativePercent + ac.calculatedPercent) * 3.6;
+    const midAngle = (startAngle + endAngle) / 2;
+    
+    pieSegments.push({
+      ...ac,
+      startAngle,
+      endAngle,
+      midAngle,
+      color: getColor(ac.name),
+      index
+    });
+    
+    cumulativePercent += ac.calculatedPercent;
+  });
+
+  // SVG pie chart helpers
+  const polarToCartesian = (centerX, centerY, radius, angleInDegrees) => {
+    const angleInRadians = (angleInDegrees - 90) * Math.PI / 180;
+    return {
+      x: centerX + (radius * Math.cos(angleInRadians)),
+      y: centerY + (radius * Math.sin(angleInRadians))
+    };
+  };
+
+  const describeArc = (x, y, radius, startAngle, endAngle) => {
+    const start = polarToCartesian(x, y, radius, endAngle);
+    const end = polarToCartesian(x, y, radius, startAngle);
+    const largeArcFlag = endAngle - startAngle <= 180 ? "0" : "1";
+    
+    return [
+      "M", x, y,
+      "L", start.x, start.y,
+      "A", radius, radius, 0, largeArcFlag, 0, end.x, end.y,
+      "Z"
+    ].join(" ");
+  };
+
+  // Calculate label positions
+  const getLabelPosition = (segment, radius, centerX, centerY) => {
+    const midAngleRad = (segment.midAngle - 90) * Math.PI / 180;
+    const labelRadius = radius + 15; // Distance from pie edge
+    return {
+      x: centerX + labelRadius * Math.cos(midAngleRad),
+      y: centerY + labelRadius * Math.sin(midAngleRad)
+    };
+  };
+
+  // Calculate callout line positions for labels
+  const getCalloutPoints = (segment, innerRadius, outerRadius, centerX, centerY) => {
+    const midAngleRad = (segment.midAngle - 90) * Math.PI / 180;
+    
+    // Point on the pie edge
+    const pieEdge = {
+      x: centerX + innerRadius * Math.cos(midAngleRad),
+      y: centerY + innerRadius * Math.sin(midAngleRad)
+    };
+    
+    // Point extending outward
+    const outerPoint = {
+      x: centerX + outerRadius * Math.cos(midAngleRad),
+      y: centerY + outerRadius * Math.sin(midAngleRad)
+    };
+    
+    // Horizontal endpoint for label
+    const horizontalEnd = {
+      x: outerPoint.x + (midAngleRad > -Math.PI/2 && midAngleRad < Math.PI/2 ? 20 : -20),
+      y: outerPoint.y
+    };
+    
+    return { pieEdge, outerPoint, horizontalEnd };
+  };
+
+  const pieRadius = 120;
+  const centerX = 200;
+  const centerY = 150;
+  const svgWidth = 400;
+  const svgHeight = 300;
 
   return (
     <div className="bg-white rounded-2xl border border-gray-200/60 shadow-sm h-full flex flex-col">
+      {/* Warning Banner - shown when using fallback parsing or failed */}
+      {warning && (
+        <div className={`px-4 py-3 border-b ${
+          parsingMethod === 'failed' 
+            ? 'bg-red-50 border-red-100' 
+            : 'bg-amber-50 border-amber-100'
+        }`}>
+          <div className="flex items-start gap-3">
+            <div className={`flex-shrink-0 mt-0.5 ${
+              parsingMethod === 'failed' ? 'text-red-500' : 'text-amber-500'
+            }`}>
+              <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} 
+                  d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" 
+                />
+              </svg>
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className={`text-sm font-medium ${
+                parsingMethod === 'failed' ? 'text-red-800' : 'text-amber-800'
+              }`}>
+                {parsingMethod === 'failed' ? 'Parsing Error' : 'Accuracy Notice'}
+              </p>
+              <p className={`text-xs mt-0.5 ${
+                parsingMethod === 'failed' ? 'text-red-600' : 'text-amber-600'
+              }`}>
+                {warning}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <div className="px-6 py-4 border-b border-gray-100">
         <div className="flex items-center justify-between">
@@ -85,55 +202,125 @@ export default function AssetAllocation({ fund }) {
         </div>
       </div>
 
-      {/* Stacked Bar Overview */}
-      <div className="px-6 pt-5">
-        <div className="h-3 bg-gray-100 rounded-full overflow-hidden flex shadow-inner">
-          {classesWithPercent.map((ac, i) => (
-            <div
-              key={i}
-              className={`h-full ${getColor(ac.name).bg} transition-all duration-700`}
-              style={{ width: `${ac.calculatedPercent}%` }}
-              title={`${ac.name}: ${ac.calculatedPercent.toFixed(1)}%`}
-            />
-          ))}
-        </div>
-      </div>
-
-      {/* Asset Class List */}
-      <div className="p-6 flex-1 overflow-auto">
-        <div className="space-y-4">
-          {classesWithPercent.map((ac, i) => {
-            const color = getColor(ac.name);
-            const barWidth = maxValue > 0 ? (ac.value / maxValue) * 100 : 0;
-            
-            return (
-              <div key={i} className="group">
-                {/* Row Header */}
-                <div className="flex items-center justify-between mb-2">
-                  <div className="flex items-center gap-2">
-                    <span className={`w-2.5 h-2.5 rounded-full ${color.bg}`} />
-                    <span className="text-sm font-medium text-gray-900">{ac.name}</span>
-                  </div>
-                  <div className="flex items-center gap-4">
-                    <span className="text-sm font-semibold text-gray-900 tabular-nums">
-                      {formatCurrency(ac.value)}
-                    </span>
-                    <span className={`text-xs font-semibold tabular-nums min-w-[50px] text-right ${color.text}`}>
-                      {ac.calculatedPercent.toFixed(1)}%
-                    </span>
-                  </div>
-                </div>
-                
-                {/* Progress Bar */}
-                <div className="h-2 bg-gray-100 rounded-full overflow-hidden">
-                  <div 
-                    className={`h-full ${color.bg} transition-all duration-700 ease-out rounded-full`}
-                    style={{ width: `${barWidth}%` }}
+      {/* Pie Chart and Legend Container */}
+      <div className="p-6 flex-1 flex flex-col lg:flex-row gap-6 items-center">
+        {/* Pie Chart with Labels */}
+        <div className="relative flex-shrink-0">
+          <svg 
+            width={svgWidth} 
+            height={svgHeight} 
+            viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+            className="overflow-visible"
+          >
+            {/* Pie segments */}
+            {pieSegments.map((segment, i) => {
+              if (segment.calculatedPercent <= 0) return null;
+              
+              // Handle case where one segment is 100%
+              if (segment.calculatedPercent >= 99.9) {
+                return (
+                  <circle
+                    key={i}
+                    cx={centerX}
+                    cy={centerY}
+                    r={pieRadius}
+                    fill={segment.color}
+                    stroke="#fff"
+                    strokeWidth="1"
                   />
+                );
+              }
+              
+              return (
+                <path
+                  key={i}
+                  d={describeArc(centerX, centerY, pieRadius, segment.startAngle, segment.endAngle)}
+                  fill={segment.color}
+                  stroke="#fff"
+                  strokeWidth="1"
+                />
+              );
+            })}
+            
+            {/* Labels with callout lines */}
+            {pieSegments.map((segment, i) => {
+              if (segment.calculatedPercent <= 0) return null;
+              
+              const callout = getCalloutPoints(segment, pieRadius, pieRadius + 30, centerX, centerY);
+              const isRightSide = segment.midAngle >= 0 && segment.midAngle <= 180;
+              
+              // Calculate text position
+              const textX = callout.horizontalEnd.x + (isRightSide ? 5 : -5);
+              const textAnchor = isRightSide ? 'start' : 'end';
+              
+              return (
+                <g key={`label-${i}`}>
+                  {/* Callout line */}
+                  <polyline
+                    points={`${callout.pieEdge.x},${callout.pieEdge.y} ${callout.outerPoint.x},${callout.outerPoint.y} ${callout.horizontalEnd.x},${callout.horizontalEnd.y}`}
+                    fill="none"
+                    stroke="#666"
+                    strokeWidth="1"
+                  />
+                  
+                  {/* Asset class name */}
+                  <text
+                    x={textX}
+                    y={callout.horizontalEnd.y - 6}
+                    textAnchor={textAnchor}
+                    fill="#374151"
+                    fontSize="11"
+                    fontWeight="500"
+                  >
+                    {segment.name}
+                  </text>
+                  
+                  {/* Value */}
+                  <text
+                    x={textX}
+                    y={callout.horizontalEnd.y + 8}
+                    textAnchor={textAnchor}
+                    fill="#6b7280"
+                    fontSize="10"
+                  >
+                    {formatCurrency(segment.value)}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+
+        {/* Legend with Percentages */}
+        <div className="flex-1 min-w-0">
+          <div className="space-y-2">
+            {classesWithPercent.map((ac, i) => {
+              const color = getColor(ac.name);
+              
+              return (
+                <div key={i} className="flex items-center justify-between gap-4 py-1.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span 
+                      className="w-3 h-3 rounded-sm flex-shrink-0" 
+                      style={{ backgroundColor: color }}
+                    />
+                    <span className="text-sm text-gray-700 truncate">{ac.name}</span>
+                  </div>
+                  <span className="text-sm font-semibold text-gray-900 tabular-nums flex-shrink-0">
+                    {ac.calculatedPercent.toFixed(1)}%
+                  </span>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
+          
+          {/* Total row */}
+          <div className="mt-4 pt-3 border-t border-gray-200">
+            <div className="flex items-center justify-between gap-4">
+              <span className="text-sm font-medium text-gray-700">Total:</span>
+              <span className="text-sm font-bold text-gray-900 tabular-nums">100.0%</span>
+            </div>
+          </div>
         </div>
       </div>
     </div>

@@ -144,10 +144,14 @@ const ASSET_CLASS_COLORS = {
   'Australian Equities': '#F04B23',
   'Australian Fixed Interest': '#94a3b8',
   'Cash': '#ecc94b',
+  'Direct Property': '#10b981',
   'International Equities': '#9f7aea',
+  'International Fixed Interest': '#6366f1',
   'Listed Property': '#ed8936',
   'Other': '#718096',
-  'Unknown': '#a0aec0'
+  'Unknown': '#a0aec0',
+  'Foreign Cash': '#fbbf24',
+  'Mortgages': '#78716c'
 };
 
 /**
@@ -155,12 +159,16 @@ const ASSET_CLASS_COLORS = {
  */
 const ASSET_CLASS_LABELS = {
   'Australian Equities': 'AU Equities',
-  'Australian Fixed Interest': 'Fixed Interest',
+  'Australian Fixed Interest': 'AU Fixed Interest',
   'Cash': 'Cash',
+  'Direct Property': 'Direct Property',
   'International Equities': 'Intl Equities',
-  'Listed Property': 'Property',
+  'International Fixed Interest': 'Intl Fixed Interest',
+  'Listed Property': 'Listed Property',
   'Other': 'Other',
-  'Unknown': 'Unknown'
+  'Unknown': 'Unknown',
+  'Foreign Cash': 'Foreign Cash',
+  'Mortgages': 'Mortgages'
 };
 
 /**
@@ -312,9 +320,10 @@ export default function FinancialDashboard({ fund, onReset, onRerunAnalysis }) {
     };
   });
   
-  // Top asset classes for the bar chart (show top 4 in main bar, rest in legend)
-  const topAssetClasses = assetClassesWithPercent.slice(0, 4);
-  const allAssetClassesForLegend = assetClassesWithPercent.slice(0, 6);
+  // Show ALL asset classes in the bar chart
+  const topAssetClasses = assetClassesWithPercent;
+  // Show top 8 in legend (or all if fewer)
+  const allAssetClassesForLegend = assetClassesWithPercent;
   
   // Generate dynamic insights for the insights panel
   const displayInsights = generateDisplayInsights({
@@ -323,6 +332,9 @@ export default function FinancialDashboard({ fund, onReset, onRerunAnalysis }) {
     oneYearDiff,
     dollarReturn
   });
+
+  // Shared grid template for legend consistency
+  const legendGridCols = 'minmax(0, 1fr) 400px 55px';
 
   return (
     <div style={{
@@ -647,11 +659,11 @@ export default function FinancialDashboard({ fund, onReset, onRerunAnalysis }) {
         {/* Asset Allocation & Benchmark Row */}
         <div style={{
           display: 'grid',
-          gridTemplateColumns: '1.4fr 1fr',
+          gridTemplateColumns: '1.5fr 1fr',
           gap: '24px',
           marginBottom: '24px',
         }}>
-          {/* Asset Allocation */}
+          {/* Asset Allocation - Pie Chart */}
           <div style={{
             backgroundColor: '#ffffff',
             borderRadius: '12px',
@@ -669,79 +681,181 @@ export default function FinancialDashboard({ fund, onReset, onRerunAnalysis }) {
               Asset Allocation
             </div>
             
-            {/* Horizontal bar */}
-            <div style={{
-              display: 'flex',
-              height: '40px',
-              borderRadius: '6px',
-              overflow: 'hidden',
-              marginBottom: '20px',
-            }}>
-              {topAssetClasses.length > 0 ? (
-                topAssetClasses.map((ac, i) => (
-                  <div 
-                    key={ac.name}
-                    style={{ 
-                      width: `${ac.percent}%`, 
-                      backgroundColor: ac.color,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      position: 'relative' 
-                    }}
-                  >
-                    {ac.percent > 15 && (
-                      <span style={{ 
-                        fontSize: '13px', 
-                        fontWeight: '600',
-                        color: '#ffffff',
+            {topAssetClasses.length > 0 ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '32px' }}>
+                {/* Pie Chart SVG */}
+                <svg width="240" height="240" viewBox="0 0 240 240" style={{ flexShrink: 0, minWidth: '240px', minHeight: '240px' }}>
+                  {(() => {
+                    const centerX = 120;
+                    const centerY = 120;
+                    const radius = 80;
+                    let cumulativePercent = 0;
+                    
+                    const polarToCartesian = (cx, cy, r, angleInDegrees) => {
+                      const angleInRadians = (angleInDegrees - 90) * Math.PI / 180;
+                      return {
+                        x: cx + (r * Math.cos(angleInRadians)),
+                        y: cy + (r * Math.sin(angleInRadians))
+                      };
+                    };
+                    
+                    const describeArc = (cx, cy, r, startAngle, endAngle) => {
+                      const start = polarToCartesian(cx, cy, r, endAngle);
+                      const end = polarToCartesian(cx, cy, r, startAngle);
+                      const largeArcFlag = endAngle - startAngle <= 180 ? "0" : "1";
+                      return `M ${cx} ${cy} L ${start.x} ${start.y} A ${r} ${r} 0 ${largeArcFlag} 0 ${end.x} ${end.y} Z`;
+                    };
+                    
+                    return topAssetClasses.map((ac, i) => {
+                      if (ac.percent <= 0) return null;
+                      
+                      const startAngle = cumulativePercent * 3.6;
+                      const endAngle = (cumulativePercent + ac.percent) * 3.6;
+                      
+                      const segment = (
+                        <g key={i}>
+                          {ac.percent >= 99.9 ? (
+                            <circle cx={centerX} cy={centerY} r={radius} fill={ac.color} stroke="#fff" strokeWidth="2" />
+                          ) : (
+                            <path
+                              d={describeArc(centerX, centerY, radius, startAngle, endAngle)}
+                              fill={ac.color}
+                              stroke="#fff"
+                              strokeWidth="2"
+                            />
+                          )}
+                        </g>
+                      );
+                      
+                      cumulativePercent += ac.percent;
+                      return segment;
+                    });
+                  })()}
+                </svg>
+                
+                {/* Legend with percentages and values */}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  {/* Column Headers */}
+                  <div style={{ 
+                    display: 'grid',
+                    gridTemplateColumns: legendGridCols,
+                    alignItems: 'center', 
+                    gap: '16px',
+                    paddingBottom: '8px',
+                    marginBottom: '8px',
+                    borderBottom: '1px solid #e5e7eb'
+                  }}>
+                    <span style={{ 
+                      fontSize: '11px', 
+                      fontWeight: '600', 
+                      color: '#6b7280',
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.5px'
+                    }}>
+                      Asset Class
+                    </span>
+                    <span style={{ 
+                      fontSize: '11px', 
+                      fontWeight: '600', 
+                      color: '#6b7280',
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.5px',
+                      textAlign: 'center',
+                      justifySelf: 'center'
+                    }}>
+                      Value
+                    </span>
+                    <span style={{ 
+                      fontSize: '11px', 
+                      fontWeight: '600', 
+                      color: '#6b7280',
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.5px',
+                      textAlign: 'right',
+                      justifySelf: 'end'
+                    }}>
+                      %
+                    </span>
+                  </div>
+                  
+                  {/* Data Rows */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {allAssetClassesForLegend.map((item, i) => (
+                      <div key={item.name} style={{ 
+                        display: 'grid',
+                        gridTemplateColumns: legendGridCols,
+                        alignItems: 'center', 
+                        gap: '16px',
+                        padding: '4px 0'
                       }}>
-                        {ac.percent.toFixed(1)}%
-                      </span>
-                    )}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                          <div style={{
+                            width: '12px',
+                            height: '12px',
+                            borderRadius: '2px',
+                            backgroundColor: item.color,
+                            flexShrink: 0
+                          }} />
+                          <span style={{ 
+                            fontSize: '13px', 
+                            color: '#374151',
+                            whiteSpace: 'nowrap',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis'
+                          }}>
+                            {item.label}
+                          </span>
+                        </div>
+                        <span style={{ 
+                          fontSize: '13px', 
+                          color: '#6b7280',
+                          textAlign: 'center',
+                          justifySelf: 'center'
+                        }}>
+                          {formatCurrencyCompact(item.value)}
+                        </span>
+                        <span style={{ 
+                          fontSize: '13px', 
+                          fontWeight: '600', 
+                          color: '#111827',
+                          textAlign: 'right',
+                          justifySelf: 'end'
+                        }}>
+                          {item.percent.toFixed(1)}%
+                        </span>
+                      </div>
+                    ))}
                   </div>
-                ))
-              ) : (
-                <div style={{ 
-                  width: '100%', 
-                  backgroundColor: '#f3f4f6',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: '#9ca3af',
-                  fontSize: '13px'
-                }}>
-                  No allocation data
-                </div>
-              )}
-            </div>
-
-            {/* Legend */}
-            <div style={{
-              display: 'flex',
-              gap: '32px',
-            }}>
-              {allAssetClassesForLegend.length > 0 ? (
-                allAssetClassesForLegend.slice(0, 4).map((item, i) => (
-                  <div key={item.name} style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <div style={{
-                      width: '12px',
-                      height: '12px',
-                      borderRadius: '2px',
-                      backgroundColor: item.color
-                    }} />
-                    <div>
-                      <div style={{ fontSize: '13px', fontWeight: '500', color: '#374151' }}>{item.label}</div>
-                      <div style={{ fontSize: '12px', color: '#6b7280' }}>{formatCurrencyCompact(item.value)}</div>
-                    </div>
+                  {/* Total row */}
+                  <div style={{ 
+                    marginTop: '12px', 
+                    paddingTop: '12px', 
+                    borderTop: '1px solid #e5e7eb',
+                    display: 'grid',
+                    gridTemplateColumns: legendGridCols,
+                    alignItems: 'center',
+                    gap: '16px'
+                  }}>
+                    <span style={{ fontSize: '13px', fontWeight: '600', color: '#374151' }}>Total:</span>
+                    <span style={{ fontSize: '13px', fontWeight: '600', color: '#111827', textAlign: 'center', justifySelf: 'center' }}>
+                      {formatCurrencyCompact(totalValue)}
+                    </span>
+                    <span style={{ fontSize: '13px', fontWeight: '700', color: '#111827', textAlign: 'right', justifySelf: 'end' }}>100.0%</span>
                   </div>
-                ))
-              ) : (
-                <div style={{ color: '#9ca3af', fontSize: '13px' }}>
-                  Upload asset allocation report for breakdown
                 </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              <div style={{ 
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                height: '200px',
+                color: '#9ca3af',
+                fontSize: '13px'
+              }}>
+                Upload asset allocation report for breakdown
+              </div>
+            )}
           </div>
 
           {/* Benchmark Comparison */}
@@ -750,6 +864,8 @@ export default function FinancialDashboard({ fund, onReset, onRerunAnalysis }) {
             borderRadius: '12px',
             padding: '24px',
             border: '1px solid #e5e7eb',
+            display: 'flex',
+            flexDirection: 'column',
           }}>
             <div style={{
               fontSize: '11px',
@@ -762,52 +878,60 @@ export default function FinancialDashboard({ fund, onReset, onRerunAnalysis }) {
               vs {benchmarkName}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'flex-end', gap: '24px' }}>
+            <div style={{ 
+              display: 'flex', 
+              alignItems: 'center', 
+              justifyContent: 'center',
+              flex: 1,
+              gap: '40px'
+            }}>
               {/* Bar Chart */}
-              <div style={{ display: 'flex', alignItems: 'flex-end', gap: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-end', gap: '24px' }}>
                 {/* Fund Bar */}
                 <div style={{ textAlign: 'center' }}>
                   <div style={{
-                    fontSize: '14px',
-                    fontWeight: '600',
+                    fontSize: '20px',
+                    fontWeight: '700',
                     color: '#F04B23',
-                    marginBottom: '8px'
+                    marginBottom: '12px'
                   }}>
                     {formatPercent(oneYearReturn, 2)}
                   </div>
                   <div style={{
-                    width: '56px',
-                    height: `${calcBarHeight(oneYearReturn, 80)}px`,
+                    width: '90px',
+                    height: `${calcBarHeight(oneYearReturn, 160)}px`,
                     backgroundColor: '#F04B23',
-                    borderRadius: '4px 4px 0 0',
+                    borderRadius: '6px 6px 0 0',
                   }} />
                   <div style={{
-                    fontSize: '12px',
+                    fontSize: '14px',
                     color: '#6b7280',
-                    marginTop: '8px'
+                    marginTop: '12px',
+                    fontWeight: '500'
                   }}>Fund</div>
                 </div>
 
                 {/* Benchmark Bar */}
                 <div style={{ textAlign: 'center' }}>
                   <div style={{
-                    fontSize: '14px',
-                    fontWeight: '600',
+                    fontSize: '20px',
+                    fontWeight: '700',
                     color: '#6b7280',
-                    marginBottom: '8px'
+                    marginBottom: '12px'
                   }}>
                     {formatPercent(oneYearBenchmark, 2)}
                   </div>
                   <div style={{
-                    width: '56px',
-                    height: `${calcBarHeight(oneYearBenchmark, 80)}px`,
+                    width: '90px',
+                    height: `${calcBarHeight(oneYearBenchmark, 160)}px`,
                     backgroundColor: '#d1d5db',
-                    borderRadius: '4px 4px 0 0',
+                    borderRadius: '6px 6px 0 0',
                   }} />
                   <div style={{
-                    fontSize: '12px',
+                    fontSize: '14px',
                     color: '#6b7280',
-                    marginTop: '8px'
+                    marginTop: '12px',
+                    fontWeight: '500'
                   }}>Bench</div>
                 </div>
               </div>
@@ -815,22 +939,21 @@ export default function FinancialDashboard({ fund, onReset, onRerunAnalysis }) {
               {/* Alpha Badge */}
               {oneYearDiff !== null && (
                 <div style={{
-                  marginLeft: 'auto',
                   backgroundColor: oneYearDiff >= 0 ? '#f0fdf4' : '#fef2f2',
                   border: `1px solid ${oneYearDiff >= 0 ? '#bbf7d0' : '#fecaca'}`,
-                  borderRadius: '8px',
-                  padding: '12px 20px',
+                  borderRadius: '12px',
+                  padding: '20px 32px',
                   textAlign: 'center',
                 }}>
                   <div style={{
-                    fontSize: '11px',
-                    fontWeight: '500',
+                    fontSize: '12px',
+                    fontWeight: '600',
                     color: oneYearDiff >= 0 ? '#16a34a' : '#dc2626',
                     letterSpacing: '1px',
-                    marginBottom: '4px'
+                    marginBottom: '8px'
                   }}>ALPHA</div>
                   <div style={{
-                    fontSize: '24px',
+                    fontSize: '36px',
                     fontWeight: '700',
                     color: oneYearDiff >= 0 ? '#16a34a' : '#dc2626',
                   }}>{formatPercent(oneYearDiff, 2, true)}</div>
@@ -978,7 +1101,7 @@ function generateDisplayInsights({ classification, growthPercent, oneYearDiff, d
       growth: `${growthPercent.toFixed(1)}% growth allocation targeting long-term capital appreciation.`
     };
     insights.push({
-      icon: '🚀',
+      icon: '',
       title: `${capitalize(classification)} Strategy`,
       desc: strategyDescs[classification] || 'Classification determined',
       accent: '#F04B23'
@@ -996,7 +1119,7 @@ function generateDisplayInsights({ classification, growthPercent, oneYearDiff, d
   if (oneYearDiff !== null) {
     const isOutperforming = oneYearDiff >= 0;
     insights.push({
-      icon: '🏆',
+      icon: '',
       title: isOutperforming ? 'Strong Outperformance' : 'Below Benchmark',
       desc: `${oneYearDiff >= 0 ? '+' : ''}${oneYearDiff.toFixed(2)}% vs benchmark indicates ${isOutperforming ? 'superior fund selection.' : 'room for improvement.'}`,
       accent: isOutperforming ? '#16a34a' : '#dc2626'
@@ -1014,7 +1137,7 @@ function generateDisplayInsights({ classification, growthPercent, oneYearDiff, d
   if (dollarReturn !== null) {
     const isPositive = dollarReturn >= 0;
     insights.push({
-      icon: '📈',
+      icon: '',
       title: isPositive ? 'Capital Growth' : 'Capital Loss',
       desc: `${isPositive ? '+' : ''}${formatCurrencyCompact(dollarReturn)} this period driven by ${isPositive ? 'strong equity market performance.' : 'market conditions.'}`,
       accent: isPositive ? '#16a34a' : '#dc2626'

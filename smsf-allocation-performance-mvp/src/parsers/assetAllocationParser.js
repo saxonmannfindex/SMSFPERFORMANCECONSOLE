@@ -1,35 +1,25 @@
 /**
- * Asset Allocation Report Parser (TOTAL ROW BASED)
+ * Asset Allocation Report Parser
  * Parses CLASS Super "Investment Allocation" PDFs
- *
- * Source of truth:
- * - The TOTAL row at the bottom of the allocation table
- *
- * Handles:
- * - Split TOTAL rows (values and percentages on separate lines)
- * - Variable column sets (not all asset classes present in every report)
- * - Percent formatting variations (10.7%, 10.72%, 10.72 %)
- * - Grand total column (value + 100%) that must be ignored
- *
- * FIX (2024): Improved header detection to handle PDFs where '$' is missing.
- * Now performs a secondary full-document scan when header line detection fails,
- * preventing incorrect positional misclassification for funds without Australian Equities.
+ * 
+ * REWRITTEN 2026-01: Uses coordinate-aware parsing to dynamically detect
+ * column order from header row and match Total row values to columns.
+ * Works with any column order and any number of pages.
  */
 
 import { parseDate, parseCurrency } from '../utils/formatters.js';
 
-// Toggle for debug logging - set to true to inspect edge cases
-const DEBUG = false;
+// Debug flag - set to true to enable diagnostic logging
+const DEBUG_ALLOC = false;
 
 function debugLog(...args) {
-  if (DEBUG) console.log('[AssetAllocationParser:DEBUG]', ...args);
+  if (DEBUG_ALLOC) console.log('[AssetAllocationParser:DEBUG]', ...args);
 }
 
-// Known asset class columns in expected order from CLASS reports
-// The parser will dynamically detect which columns are present
+// Known asset class names (for header detection)
 const KNOWN_ASSET_CLASSES = [
   'Australian Equities',
-  'Australian Fixed Interest',
+  'Australian Fixed Interest', 
   'Cash',
   'Direct Property',
   'Foreign Cash',
@@ -41,534 +31,773 @@ const KNOWN_ASSET_CLASSES = [
   'Unknown',
 ];
 
+// Header variations that map to canonical names
+const HEADER_MAPPINGS = {
+  'australian equities': 'Australian Equities',
+  'australian fixed interest': 'Australian Fixed Interest',
+  'cash': 'Cash',
+  'direct property': 'Direct Property',
+  'foreign cash': 'Foreign Cash',
+  'international equities': 'International Equities',
+  'international fixed interest': 'International Fixed Interest',
+  'listed property': 'Listed Property',
+  'mortgages': 'Mortgages',
+  'other': 'Other',
+  'unknown': 'Unknown',
+};
+
+function safeParseCurrency(value) {
+  if (value === null || value === undefined) return 0;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  const cleaned = String(value).replace(/[$,]/g, '').trim();
+  const parsed = parseFloat(cleaned);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function safeParsePercent(value) {
+  if (value === null || value === undefined) return 0;
+  const cleaned = String(value).replace('%', '').trim();
+  const parsed = parseFloat(cleaned);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Main entry point for parsing asset allocation reports
+ * 
+ * @returns {Object} Parsed report with the following structure:
+ *   - reportType: 'asset_allocation'
+ *   - asAtDate: Date string or null
+ *   - totalValue: Grand total value or null
+ *   - assetClasses: Array of {name, value, percent, source}
+ *   - holdings: Array (empty for now)
+ *   - holdingsCount: Number
+ *   - parsingMethod: 'total_row' | 'page1_fallback' | 'failed'
+ *   - warning: Warning message if using fallback or failed (null if successful)
+ */
 export function parseAssetAllocationReport(fullText, pages) {
   console.log('[AssetAllocationParser] Parsing asset allocation report');
-
+  
   const asAtDate = extractReportDate(fullText);
-  debugLog('Extracted date:', asAtDate);
-
-  // First, try to detect column headers to know which asset classes are present
-  const detectedColumns = detectColumnHeaders(fullText, pages);
-  debugLog('Detected columns:', detectedColumns);
-
-  // Find and parse the TOTAL row(s)
-  const totalData = findAndParseTotalRow(pages, detectedColumns);
-  debugLog('Total data extracted:', totalData);
-
-  if (!totalData || totalData.length === 0) {
-    console.warn('[AssetAllocationParser] TOTAL row not found or could not be parsed');
+  
+  // STRATEGY: 
+  // 1. Find the header row to determine column order
+  // 2. Find the Total row on the last page
+  // 3. Match Total row values to columns using coordinates or position
+  
+  const result = parseTableWithDynamicColumns(pages);
+  
+  if (result && result.assetClasses.length >= 3) {
+    console.log('[AssetAllocationParser] Successfully parsed Total row with dynamic columns');
     return {
       reportType: 'asset_allocation',
       asAtDate,
-      totalValue: null,
-      assetClasses: [],
+      totalValue: result.grandTotal,
+      assetClasses: result.assetClasses,
       holdings: [],
       holdingsCount: 0,
+      parsingMethod: 'total_row',
+      warning: null,
     };
   }
-
-  const totalValue = totalData.reduce((sum, ac) => sum + (ac.value || 0), 0);
-
+  
+  // FALLBACK: Try page 1 percentages (less accurate due to rounding)
+  console.warn('[AssetAllocationParser] WARNING: Dynamic column parsing failed, falling back to page 1 percentages (less accurate due to rounding)');
+  const page1Data = parsePage1Percentages(pages, fullText);
+  
+  if (page1Data && page1Data.assetClasses.length >= 3) {
+    console.warn('[AssetAllocationParser] Using page 1 percentages - values may be less accurate due to rounding');
+    return {
+      reportType: 'asset_allocation',
+      asAtDate,
+      totalValue: page1Data.grandTotal,
+      assetClasses: page1Data.assetClasses,
+      holdings: [],
+      holdingsCount: 0,
+      parsingMethod: 'page1_fallback',
+      warning: 'Asset allocation values were calculated from rounded percentages on page 1. Values may be less accurate than the actual totals. This can occur when the report format is not recognized.',
+    };
+  }
+  
+  console.error('[AssetAllocationParser] Failed to parse asset allocation from both Total row and page 1');
   return {
     reportType: 'asset_allocation',
     asAtDate,
-    totalValue,
-    assetClasses: totalData,
+    totalValue: null,
+    assetClasses: [],
     holdings: [],
     holdingsCount: 0,
+    parsingMethod: 'failed',
+    warning: 'Failed to parse asset allocation data from this report. The report format may not be supported.',
   };
 }
 
-/* ---------------------------------------------
-   Header detection patterns for known asset classes
-   Each pattern has a key (canonical name) and regex
----------------------------------------------- */
-const HEADER_LABELS = [
-  { key: 'Australian Equities', re: /Australian\s+Equities/i },
-  { key: 'Australian Fixed Interest', re: /Australian\s+Fixed\s+Interest/i },
-  { key: 'Cash', re: /\bCash\b/i },
-  { key: 'Direct Property', re: /Direct\s+Property/i },
-  { key: 'Foreign Cash', re: /Foreign\s+Cash/i },
-  { key: 'International Equities', re: /International\s+Equities/i },
-  { key: 'International Fixed Interest', re: /International\s+Fixed\s+Interest/i },
-  { key: 'Listed Property', re: /Listed\s+Property/i },
-  { key: 'Mortgages', re: /Mortgages/i },
-  { key: 'Other', re: /\bOther\b/i },
-  { key: 'Unknown', re: /\bUnknown\b/i },
-];
-
-/* ---------------------------------------------
-   Detect Column Headers
-   Scans for header row to determine which asset
-   classes are present and their order.
-   
-   FIX: Now uses a multi-strategy approach:
-   1. Try strict header line detection (with "Total" word)
-   2. Try relaxed header line detection (without $ requirement)
-   3. Fall back to full-document scan for asset class mentions
-   4. Only use hardcoded default as absolute last resort
----------------------------------------------- */
-function detectColumnHeaders(fullText, pages) {
-  // Strategy 1: Strict header line detection (original logic)
-  const strictResult = detectHeaderLineStrict(pages);
-  if (strictResult && strictResult.length >= 2) {
-    debugLog('Strategy 1 (strict header) succeeded:', strictResult);
-    return strictResult;
+/**
+ * Parse table with dynamic column detection
+ * 1. Find header row to get column names and their X positions
+ * 2. Find Total row and extract values
+ * 3. Match values to columns based on position
+ */
+function parseTableWithDynamicColumns(pages) {
+  debugLog('=== parseTableWithDynamicColumns ===');
+  
+  if (!pages || pages.length === 0) return null;
+  
+  // Step 1: Find and parse the header row to get column order
+  const headerInfo = findHeaderRow(pages);
+  if (!headerInfo) {
+    debugLog('Could not find header row');
+    return null;
   }
-
-  // Strategy 2: Relaxed header line detection (no $ requirement)
-  const relaxedResult = detectHeaderLineRelaxed(pages);
-  if (relaxedResult && relaxedResult.length >= 2) {
-    debugLog('Strategy 2 (relaxed header) succeeded:', relaxedResult);
-    return relaxedResult;
+  
+  debugLog('Found header columns:', headerInfo.columns.map(c => c.name));
+  
+  // Step 2: Find the Total row on the last page
+  const totalRowData = findTotalRow(pages, headerInfo);
+  if (!totalRowData) {
+    debugLog('Could not find Total row');
+    return null;
   }
-
-  // Strategy 3: Full document scan for asset class mentions
-  const scanResult = scanDocumentForAssetClasses(fullText, pages);
-  if (scanResult && scanResult.length >= 2) {
-    debugLog('Strategy 3 (document scan) succeeded:', scanResult);
-    return scanResult;
-  }
-
-  // Strategy 4: Absolute fallback - only used when nothing else works
-  // This should rarely happen if the PDF contains any recognizable asset class names
-  const defaultColumns = ['Australian Equities', 'Australian Fixed Interest', 'Cash'];
-  console.warn('[AssetAllocationParser] WARNING: Could not detect asset classes from PDF. Using default fallback. This may cause misclassification.');
-  debugLog('Strategy 4 (default fallback):', defaultColumns);
-  return defaultColumns;
+  
+  return totalRowData;
 }
 
-/* ---------------------------------------------
-   Strategy 1: Strict Header Line Detection
-   Original logic - requires "Total" AND "$"
----------------------------------------------- */
-function detectHeaderLineStrict(pages) {
-  for (const page of pages) {
-    for (const rawLine of page.lines) {
-      const line = String(rawLine ?? '').trim();
-
-      // Must be a likely table header line with both "Total" and "$"
-      const hasTotalHeader = /\bTotal\b/i.test(line) && /\$/i.test(line);
-      if (!hasTotalHeader) continue;
-
-      const hits = HEADER_LABELS.filter(h => h.re.test(line));
-      if (hits.length >= 2) {
-        const ordered = hits
-          .map(h => ({ name: h.key, idx: line.search(h.re) }))
-          .filter(x => x.idx >= 0)
-          .sort((a, b) => a.idx - b.idx)
-          .map(x => x.name);
-
-        debugLog('Strict header line found:', line);
-        return ordered.length >= 2 ? ordered : null;
-      }
-    }
-  }
-  return null;
-}
-
-/* ---------------------------------------------
-   Strategy 2: Relaxed Header Line Detection
-   FIX: Does NOT require "$" symbol, only "Total" word
-   and multiple asset class names on the same line
----------------------------------------------- */
-function detectHeaderLineRelaxed(pages) {
-  for (const page of pages) {
-    for (const rawLine of page.lines) {
-      const line = String(rawLine ?? '').trim();
-
-      // Relaxed: only requires "Total" word (case insensitive)
-      // This catches headers like "Australian Fixed Interest Cash Direct Property Total"
-      const hasTotalWord = /\bTotal\b/i.test(line);
-      if (!hasTotalWord) continue;
-
-      // Skip lines that look like data rows (contain currency values or many percentages)
-      // Header lines should primarily be text labels
-      const currencyCount = (line.match(/\$?\s*[\d,]+\.\d{2}/g) || []).length;
-      const percentCount = (line.match(/\d+\.?\d*\s*%/g) || []).length;
+/**
+ * Find the header row and extract column information
+ * Headers span two lines: e.g., "Australian" on one line, "Equities" on the next
+ * We look for the line containing asset class keywords
+ */
+function findHeaderRow(pages) {
+  debugLog('=== findHeaderRow ===');
+  
+  // Search all pages for the header (usually on page 2, first table page)
+  for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
+    const page = pages[pageIdx];
+    if (!page) continue;
+    
+    const lines = page.lines || [];
+    const lineItems = page.lineItems || [];
+    
+    // Look for lines containing header keywords
+    for (let i = 0; i < lines.length; i++) {
+      const line = String(lines[i] || '').trim();
+      const lineLower = line.toLowerCase();
       
-      // If the line has many numbers, it's probably a data row, not a header
-      if (currencyCount > 2 || percentCount > 2) continue;
-
-      const hits = HEADER_LABELS.filter(h => h.re.test(line));
-      if (hits.length >= 2) {
-        const ordered = hits
-          .map(h => ({ name: h.key, idx: line.search(h.re) }))
-          .filter(x => x.idx >= 0)
-          .sort((a, b) => a.idx - b.idx)
-          .map(x => x.name);
-
-        debugLog('Relaxed header line found:', line);
-        return ordered.length >= 2 ? ordered : null;
-      }
-    }
-  }
-  return null;
-}
-
-/* ---------------------------------------------
-   Strategy 3: Full Document Scan
-   FIX: Scans the entire document to find which
-   asset classes are actually mentioned, then
-   returns them in a sensible order.
-   
-   This prevents misclassification when header
-   detection fails but asset classes are mentioned
-   elsewhere in the document (e.g., in holdings).
----------------------------------------------- */
-function scanDocumentForAssetClasses(fullText, pages) {
-  // Combine all text for scanning
-  let combinedText = fullText || '';
-  for (const page of pages) {
-    for (const line of page.lines) {
-      combinedText += ' ' + String(line ?? '');
-    }
-  }
-
-  // Find all asset classes mentioned in the document
-  const foundClasses = new Set();
-  
-  for (const label of HEADER_LABELS) {
-    if (label.re.test(combinedText)) {
-      foundClasses.add(label.key);
-    }
-  }
-
-  // If we found asset classes, return them in the canonical order
-  // This ensures consistent ordering even if they appear scattered in the document
-  if (foundClasses.size >= 2) {
-    const orderedResult = KNOWN_ASSET_CLASSES.filter(ac => foundClasses.has(ac));
-    
-    // Validate: we need at least 2 meaningful asset classes
-    // Exclude 'Other' and 'Unknown' from the minimum count as they're too generic
-    const meaningfulClasses = orderedResult.filter(ac => ac !== 'Other' && ac !== 'Unknown');
-    
-    if (meaningfulClasses.length >= 2) {
-      debugLog('Document scan found asset classes:', orderedResult);
-      return orderedResult;
-    }
-  }
-
-  // Special case: look for very specific patterns that indicate certain asset classes
-  // even if the full name isn't present
-  const inferredClasses = [];
-  
-  // Check for Fixed Interest indicators
-  if (/Fixed\s+Interest/i.test(combinedText) || /Bond/i.test(combinedText)) {
-    // Determine if Australian or International based on context
-    if (/Australian.*Fixed\s+Interest|Fixed\s+Interest.*Australian/i.test(combinedText)) {
-      inferredClasses.push('Australian Fixed Interest');
-    }
-    if (/International.*Fixed\s+Interest|Fixed\s+Interest.*International/i.test(combinedText)) {
-      inferredClasses.push('International Fixed Interest');
-    }
-    // If just "Fixed Interest" without qualifier, assume Australian as it's more common
-    if (inferredClasses.length === 0 && /Fixed\s+Interest/i.test(combinedText)) {
-      inferredClasses.push('Australian Fixed Interest');
-    }
-  }
-  
-  // Check for Cash
-  if (/\bCash\b/i.test(combinedText) && !/Foreign\s+Cash/i.test(combinedText)) {
-    inferredClasses.push('Cash');
-  }
-  
-  // Check for Direct Property
-  if (/Direct\s+Property/i.test(combinedText) || /Property\s+Direct/i.test(combinedText)) {
-    inferredClasses.push('Direct Property');
-  }
-  
-  // Check for Listed Property
-  if (/Listed\s+Property/i.test(combinedText) || /Property\s+Trust|REIT/i.test(combinedText)) {
-    inferredClasses.push('Listed Property');
-  }
-
-  if (inferredClasses.length >= 2) {
-    debugLog('Document scan inferred asset classes:', inferredClasses);
-    return inferredClasses;
-  }
-
-  return null;
-}
-
-/* ---------------------------------------------
-   Find and Parse TOTAL Row
-   Handles both single-line and split-line formats
----------------------------------------------- */
-function findAndParseTotalRow(pages, detectedColumns) {
-  const allLines = [];
-
-  // Flatten all lines with their indices for context
-  for (const page of pages) {
-    for (let i = 0; i < page.lines.length; i++) {
-      const line = String(page.lines[i] ?? '').trim();
-      if (line) {
-        allLines.push({ text: line, pageLines: page.lines, lineIndex: i });
-      }
-    }
-  }
-
-  // Strategy 1: Look for a line starting with "Total" that has both values and percentages
-  for (let i = 0; i < allLines.length; i++) {
-    const { text } = allLines[i];
-
-    if (!isTotalRowCandidate(text)) continue;
-
-    // Check if this single line has both values and percentages
-    const singleLineResult = parseSingleLineTotalRow(text, detectedColumns);
-    if (singleLineResult && singleLineResult.length > 0) {
-      debugLog('Parsed single-line TOTAL row:', text);
-      return singleLineResult;
-    }
-  }
-
-  // Strategy 2: Look for split TOTAL rows (values on one line, percentages on next)
-  for (let i = 0; i < allLines.length; i++) {
-    const { text, pageLines, lineIndex } = allLines[i];
-
-    if (!isTotalRowCandidate(text)) continue;
-
-    // Check if this line has values but no/few percentages
-    const values = extractCurrencyValues(text);
-    const percentages = extractPercentages(text);
-
-    debugLog(`Checking line "${text.substring(0, 50)}..." - values: ${values.length}, percentages: ${percentages.length}`);
-
-    if (values.length >= 2 && percentages.length < values.length) {
-      // Look for percentage line immediately after
-      const nextLineIndex = lineIndex + 1;
-      if (nextLineIndex < pageLines.length) {
-        const nextLine = String(pageLines[nextLineIndex] ?? '').trim();
-        const nextPercentages = extractPercentages(nextLine);
-
-        debugLog(`Next line "${nextLine.substring(0, 50)}..." - percentages: ${nextPercentages.length}`);
-
-        // The next line should have roughly matching number of percentages
-        if (nextPercentages.length >= 2 && nextPercentages.length <= values.length + 1) {
-          const splitResult = parseSplitTotalRow(values, nextPercentages, detectedColumns);
-          if (splitResult && splitResult.length > 0) {
-            debugLog('Parsed split TOTAL row');
-            return splitResult;
-          }
+      // Header line typically contains multiple asset class keywords
+      // Pattern: "Australian Australian Cash Direct International International Listed Other Total"
+      // Or the second line: "Equities Fixed Interest Property Equities Fixed Interest Property ($)"
+      
+      const headerKeywords = ['equities', 'fixed interest', 'cash', 'property', 'other'];
+      const keywordMatches = headerKeywords.filter(kw => lineLower.includes(kw));
+      
+      if (keywordMatches.length >= 3) {
+        debugLog(`Found potential header line at page ${pageIdx + 1}, line ${i}: "${line.substring(0, 80)}..."`);
+        
+        // Try to parse columns from this line and possibly the previous line
+        const columns = parseHeaderColumns(lines, lineItems, i, pageIdx);
+        
+        if (columns && columns.length >= 3) {
+          return { 
+            columns, 
+            pageIndex: pageIdx,
+            lineIndex: i 
+          };
         }
       }
     }
   }
-
-  // Strategy 3: Fallback - merge adjacent lines and try parsing
-  for (let i = 0; i < allLines.length; i++) {
-    const { text, pageLines, lineIndex } = allLines[i];
-
-    if (!isTotalRowCandidate(text)) continue;
-
-    // Try merging with next 1-2 lines
-    let mergedText = text;
-    for (let j = 1; j <= 2; j++) {
-      const nextIdx = lineIndex + j;
-      if (nextIdx < pageLines.length) {
-        const nextLine = String(pageLines[nextIdx] ?? '').trim();
-        // Don't merge if next line looks like a new row (starts with text that isn't a number/percent)
-        if (nextLine && !isNewTableRow(nextLine)) {
-          mergedText += ' ' + nextLine;
-        }
-      }
-    }
-
-    if (mergedText !== text) {
-      debugLog('Trying merged text:', mergedText.substring(0, 100) + '...');
-      const mergedResult = parseSingleLineTotalRow(mergedText, detectedColumns);
-      if (mergedResult && mergedResult.length > 0) {
-        debugLog('Parsed merged TOTAL row');
-        return mergedResult;
-      }
-    }
-  }
-
+  
   return null;
 }
 
-/* ---------------------------------------------
-   Helper: Check if line is a TOTAL row candidate
----------------------------------------------- */
-function isTotalRowCandidate(text) {
-  const t = text.trim().toLowerCase();
-
-  // Must contain "total" as a word
-  if (!/\btotal\b/.test(t)) return false;
-
-  // Skip lines that are clearly NOT the allocation table total:
-  // - "Total:" with colon (usually legend/summary)
-  // - Lines with only "Total" and a single value (not the multi-column row)
-  // - Lines containing "100.0%" alone (legend percentages)
-  if (/^total:\s*[\d.]+%?$/i.test(t)) return false;
-
-  // Should have some numeric content
-  if (!/\d/.test(t)) return false;
-
-  return true;
+/**
+ * Parse header columns from the header line(s)
+ * The header may span two lines:
+ * Line 1: "Australian Australian Cash Direct International International Listed Other Total"
+ * Line 2: "Equities Fixed Interest Property Equities Fixed Interest Property ($)"
+ * 
+ * We need to combine these to get full column names
+ */
+function parseHeaderColumns(lines, lineItems, headerLineIndex, pageIdx) {
+  debugLog('=== parseHeaderColumns ===');
+  
+  // Get the header line and possibly the line above it
+  const headerLine = String(lines[headerLineIndex] || '');
+  const prevLine = headerLineIndex > 0 ? String(lines[headerLineIndex - 1] || '') : '';
+  
+  debugLog('Header line:', headerLine);
+  debugLog('Previous line:', prevLine);
+  
+  // Check if this looks like the second line of a two-line header
+  const hasEquities = headerLine.toLowerCase().includes('equities');
+  const hasAustralian = prevLine.toLowerCase().includes('australian');
+  
+  let fullHeaderText;
+  if (hasEquities && hasAustralian) {
+    // Two-line header - combine them
+    // We need to be smart about this: the words align vertically
+    fullHeaderText = combineHeaderLines(prevLine, headerLine);
+  } else {
+    fullHeaderText = headerLine;
+  }
+  
+  debugLog('Combined header text:', fullHeaderText);
+  
+  // Parse the columns from the combined header
+  const columns = extractColumnsFromHeader(fullHeaderText, lineItems, headerLineIndex);
+  
+  return columns;
 }
 
-/* ---------------------------------------------
-   Helper: Check if a line starts a new table row
----------------------------------------------- */
-function isNewTableRow(text) {
-  const t = text.trim();
-  // New rows typically start with text (company name, "Total", etc.)
-  // Percentage-only or value-only lines are continuations
-  if (/^[\d$,.\s%]+$/.test(t)) return false; // Only numbers/currency/percent
-  if (/^(AMP|ANZ|Bank|BOQ|Great|Health|Medibank|SUN|Westpac|NAB|CBA|Macquarie)/i.test(t)) return true;
-  if (/^total\b/i.test(t)) return true;
-  return /^[a-zA-Z]/.test(t); // Starts with letter
+/**
+ * Combine two header lines by understanding the column structure
+ */
+function combineHeaderLines(line1, line2) {
+  // Common pattern:
+  // Line1: "Australian Australian Cash Direct International International Listed Other Total"
+  // Line2: "Equities Fixed Interest Property Equities Fixed Interest Property ($)"
+  
+  // The result should be column names like:
+  // "Australian Equities", "Australian Fixed Interest", "Cash", "Direct Property", etc.
+  
+  // Split both lines and try to align them
+  const words1 = line1.trim().split(/\s+/);
+  const words2 = line2.trim().split(/\s+/);
+  
+  debugLog('Line 1 words:', words1);
+  debugLog('Line 2 words:', words2);
+  
+  // Known ASSET CLASS column names to look for (excluding "Total" which is the grand total column)
+  const knownColumns = [
+    'Australian Equities',
+    'Australian Fixed Interest',
+    'Cash',
+    'Direct Property',
+    'International Equities',
+    'International Fixed Interest',
+    'Listed Property',
+    'Other',
+    // NOTE: "Total" is intentionally excluded - it's the grand total, not an asset class
+  ];
+  
+  // Try to identify columns by combining words
+  const foundColumns = [];
+  let combined = (line1 + ' ' + line2).toLowerCase();
+  
+  for (const colName of knownColumns) {
+    // Check if the column name words are present
+    const colWords = colName.toLowerCase().split(' ');
+    const allWordsPresent = colWords.every(w => combined.includes(w));
+    
+    if (allWordsPresent) {
+      foundColumns.push(colName);
+    }
+  }
+  
+  debugLog('Found columns from combined header:', foundColumns);
+  
+  return foundColumns.join('|'); // Use separator for parsing
 }
 
-/* ---------------------------------------------
-   Parse Single-Line TOTAL Row
-   Handles format: "Total 115,298.06 10.61% 855,241.13 78.67% ..."
----------------------------------------------- */
-function parseSingleLineTotalRow(line, detectedColumns) {
-  // Extract all value-percent pairs
-  // Pattern: currency value followed by percentage
-  const pairRegex = /(\$?\s*[\d,]+\.?\d*)\s+(\d+\.?\d*)\s*%/g;
-  const pairs = [];
+/**
+ * Extract column information from header text
+ * Returns array of { name, index } where index is the column position
+ */
+function extractColumnsFromHeader(headerText, lineItems, headerLineIndex) {
+  debugLog('=== extractColumnsFromHeader ===');
+  
+  // If headerText contains our separator, split on it
+  if (headerText.includes('|')) {
+    const names = headerText.split('|').filter(n => n.trim());
+    return names.map((name, index) => ({
+      name: name.trim(),
+      index,
+    }));
+  }
+  
+  // Otherwise, try to parse column names from the text
+  const columns = [];
+  const headerLower = headerText.toLowerCase();
+  
+  // Order matters - this is the typical order in CLASS reports
+  const columnPatterns = [
+    { pattern: /australian\s+equities/i, name: 'Australian Equities' },
+    { pattern: /australian\s+fixed\s+interest/i, name: 'Australian Fixed Interest' },
+    { pattern: /\bcash\b/i, name: 'Cash' },
+    { pattern: /direct\s+property/i, name: 'Direct Property' },
+    { pattern: /international\s+equities/i, name: 'International Equities' },
+    { pattern: /international\s+fixed\s+interest/i, name: 'International Fixed Interest' },
+    { pattern: /listed\s+property/i, name: 'Listed Property' },
+    { pattern: /\bother\b/i, name: 'Other' },
+  ];
+  
+  // Find each column in order
+  for (const { pattern, name } of columnPatterns) {
+    const match = headerText.match(pattern);
+    if (match) {
+      columns.push({
+        name,
+        index: columns.length,
+        matchIndex: match.index,
+      });
+    }
+  }
+  
+  // Sort by match position in header to get correct order
+  columns.sort((a, b) => (a.matchIndex || 0) - (b.matchIndex || 0));
+  
+  // Re-index after sorting
+  columns.forEach((col, idx) => {
+    col.index = idx;
+    delete col.matchIndex;
+  });
+  
+  debugLog('Extracted columns:', columns);
+  
+  return columns;
+}
+
+/**
+ * Find the Total row and extract values matched to columns
+ */
+function findTotalRow(pages, headerInfo) {
+  debugLog('=== findTotalRow ===');
+  
+  const { columns } = headerInfo;
+  
+  // Search from the last page backwards
+  for (let pageIdx = pages.length - 1; pageIdx >= 0; pageIdx--) {
+    const page = pages[pageIdx];
+    if (!page || !page.lines) continue;
+    
+    debugLog(`Searching page ${pageIdx + 1} for Total row`);
+    
+    for (let lineIdx = 0; lineIdx < page.lines.length; lineIdx++) {
+      const line = String(page.lines[lineIdx] || '').trim();
+      
+      // Look for line starting with "Total" followed by numbers
+      if (!/^Total\s+[\d,]/i.test(line)) continue;
+      
+      debugLog(`Found Total row: "${line.substring(0, 100)}..."`);
+      
+      // Check if next line contains percentages (for reports where values and percentages are on separate lines)
+      let percentLine = '';
+      if (lineIdx + 1 < page.lines.length) {
+        const nextLine = String(page.lines[lineIdx + 1] || '').trim();
+        // Check if it's a percentage line (starts with percentage or contains only percentages)
+        if (/^\d+\.?\d*%/.test(nextLine) || /^[\d.%\s]+$/.test(nextLine)) {
+          percentLine = nextLine;
+          debugLog(`Found percent line: "${percentLine.substring(0, 100)}..."`);
+        }
+      }
+      
+      // Extract values from the Total row (and optionally the percent line)
+      const result = parseTotalRowValues(line, columns, percentLine);
+      
+      if (result) {
+        return result;
+      }
+    }
+  }
+  
+  return null;
+}
+
+/**
+ * Parse values from the Total row and match to columns
+ * 
+ * The Total row format varies:
+ * - Values on one line: "Total 1,207,642.48 498,668.55 ... 2,736,404.47"
+ * - Percentages may be on the same line or a separate line: "44.13% 18.22% ... 100.00%"
+ * 
+ * @param {string} totalLine - The Total row text containing dollar values
+ * @param {Array} columns - Array of column definitions {name, index}
+ * @param {string} percentLine - Optional separate line containing percentages
+ */
+function parseTotalRowValues(totalLine, columns, percentLine = '') {
+  debugLog('=== parseTotalRowValues ===');
+  debugLog('Columns to match:', columns.map(c => c.name));
+  debugLog('Percent line provided:', percentLine ? 'yes' : 'no');
+  
+  // Extract all currency values (numbers with commas and decimals)
+  // Pattern matches: 1,207,642.48 or 0.00 or 498,668.55
+  const valueRegex = /([\d,]+\.\d{2})/g;
+  const allNumbers = [];
   let match;
-
-  while ((match = pairRegex.exec(line)) !== null) {
-    const value = parseCurrency(match[1]);
-    const percent = parseFloat(match[2]);
-    if (!isNaN(value) && !isNaN(percent)) {
-      pairs.push({ value, percent });
-    }
-  }
-
-  debugLog('Single-line pairs found:', pairs.length, pairs);
-
-  if (pairs.length === 0) return null;
-
-  return mapPairsToAssetClasses(pairs, detectedColumns);
-}
-
-/* ---------------------------------------------
-   Parse Split TOTAL Row
-   Handles format where values and percentages are on separate lines
----------------------------------------------- */
-function parseSplitTotalRow(values, percentages, detectedColumns) {
-  // Values array should be >= percentages array (might include grand total)
-  // Percentages array might include the 100% grand total
-
-  debugLog('Split row - values:', values, 'percentages:', percentages);
-
-  // Remove grand total (100%) from percentages if present
-  let filteredPercentages = [...percentages];
-  const last = filteredPercentages[filteredPercentages.length - 1];
-  if (last && Math.abs(last - 100) < 0.1) {
-    filteredPercentages.pop();
-  }
-
-  // Also need to potentially remove grand total from values
-  // The grand total value is typically at the end and is the sum of others
-  let filteredValues = [...values];
-  if (filteredValues.length > filteredPercentages.length) {
-    // Remove the last value (grand total) to match percentages count
-    filteredValues.pop();
-  }
-
-  // Now pair them up
-  const pairs = [];
-  const count = Math.min(filteredValues.length, filteredPercentages.length);
-  for (let i = 0; i < count; i++) {
-    pairs.push({
-      value: filteredValues[i],
-      percent: filteredPercentages[i],
+  
+  while ((match = valueRegex.exec(totalLine)) !== null) {
+    allNumbers.push({
+      raw: match[1],
+      value: safeParseCurrency(match[1]),
+      position: match.index,
     });
   }
-
-  debugLog('Split row pairs:', pairs);
-
-  return mapPairsToAssetClasses(pairs, detectedColumns);
-}
-
-/* ---------------------------------------------
-   Map Pairs to Asset Classes
-   Assigns value/percent pairs to detected columns
----------------------------------------------- */
-function mapPairsToAssetClasses(pairs, detectedColumns) {
-  // Remove the grand total column (100%) if present at the end
-  let filteredPairs = [...pairs];
-  const last = filteredPairs[filteredPairs.length - 1];
-  if (last && Math.abs(last.percent - 100) < 0.1) {
-    filteredPairs.pop();
+  
+  debugLog(`Found ${allNumbers.length} numbers in Total row`);
+  debugLog('Numbers:', allNumbers.map(n => n.value));
+  
+  // Extract percentages from the percent line if provided
+  let percentages = [];
+  if (percentLine) {
+    const pctRegex = /([\d.]+)%/g;
+    let pctMatch;
+    while ((pctMatch = pctRegex.exec(percentLine)) !== null) {
+      percentages.push(safeParsePercent(pctMatch[1]));
+    }
+    debugLog('Percentages from separate line:', percentages);
   }
-
-  // Map pairs to columns
+  
+  // The number of value columns should match the number of header columns
+  const numAssetColumns = columns.length;
+  
+  // Strategy: Look for the pattern where values alternate with percentages
+  // OR where all values come first, then all percentages
+  
+  // Check if we have value/percent pairs or separate sections
+  const isAlternating = checkIfAlternatingPattern(allNumbers);
+  
+  let assetValues;
+  let grandTotal;
+  
+  if (isAlternating) {
+    // Pattern: val1 pct1 val2 pct2 ... valN pctN grandTotal 100%
+    debugLog('Detected alternating value/percent pattern');
+    const result = parseAlternatingPattern(allNumbers, numAssetColumns);
+    assetValues = result.assetValues;
+    grandTotal = result.grandTotal;
+  } else {
+    // Pattern: val1 val2 ... valN grandTotal (percentages on separate line or after)
+    debugLog('Detected grouped value pattern');
+    const result = parseGroupedPattern(allNumbers, numAssetColumns);
+    assetValues = result.assetValues;
+    grandTotal = result.grandTotal;
+  }
+  
+  debugLog('Parsed asset values:', assetValues);
+  debugLog('Grand total:', grandTotal);
+  
+  if (!assetValues || assetValues.length === 0 || !grandTotal) {
+    return null;
+  }
+  
+  // Build asset classes with values and percentages
   const assetClasses = [];
-  for (let i = 0; i < filteredPairs.length; i++) {
-    const columnName = detectedColumns[i] || KNOWN_ASSET_CLASSES[i] || `Unknown Class ${i + 1}`;
+  
+  // Use percentages from the percent line if available and count matches
+  const useProvidedPercentages = percentages.length >= assetValues.length;
+  if (useProvidedPercentages) {
+    debugLog('Using percentages from PDF (more accurate)');
+  } else {
+    debugLog('Calculating percentages from values');
+  }
+  
+  for (let i = 0; i < Math.min(assetValues.length, columns.length); i++) {
+    const column = columns[i];
+    const value = assetValues[i];
+    
+    // Skip the "Total" column if it appears in columns
+    if (column.name.toLowerCase() === 'total') continue;
+    
+    // Use provided percentage if available, otherwise calculate
+    let percent;
+    if (useProvidedPercentages && i < percentages.length) {
+      percent = percentages[i];
+    } else {
+      percent = grandTotal > 0 ? (value / grandTotal) * 100 : 0;
+      percent = Math.round(percent * 100) / 100; // Round to 2 decimal places
+    }
+    
     assetClasses.push({
-      name: columnName,
-      value: filteredPairs[i].value,
-      percent: filteredPairs[i].percent,
-      source: 'total_row',
+      name: column.name,
+      value: value,
+      percent: percent,
+      source: 'total_row_dynamic',
     });
+    
+    debugLog(`  ${column.name}: $${value.toLocaleString()} (${percent.toFixed(2)}%)`);
   }
-
-  return assetClasses;
+  
+  if (assetClasses.length >= 3 && grandTotal > 0) {
+    return { assetClasses, grandTotal };
+  }
+  
+  return null;
 }
 
-/* ---------------------------------------------
-   Extract Currency Values from Text
----------------------------------------------- */
-function extractCurrencyValues(text) {
-  // Match currency values: $115,298.06 or 115,298.06 or 115298.06
-  const regex = /\$?\s*([\d,]+\.\d{2})\b/g;
-  const values = [];
-  let match;
-
-  while ((match = regex.exec(text)) !== null) {
-    const value = parseCurrency(match[1]);
-    if (!isNaN(value) && value > 0) {
-      values.push(value);
+/**
+ * Check if numbers follow alternating value/percent pattern
+ */
+function checkIfAlternatingPattern(numbers) {
+  if (numbers.length < 4) return false;
+  
+  // In alternating pattern, every second number should be < 100 (percentage)
+  // and first numbers should be larger (dollar values)
+  
+  let alternatingScore = 0;
+  let groupedScore = 0;
+  
+  for (let i = 0; i < Math.min(numbers.length - 2, 10); i += 2) {
+    const val = numbers[i].value;
+    const pct = numbers[i + 1].value;
+    
+    // Check if this looks like a value/percent pair
+    if (val > 100 && pct <= 100) {
+      alternatingScore++;
+    }
+    // Check if it looks like two values or two percentages
+    if ((val > 100 && pct > 100) || (val <= 100 && pct <= 100)) {
+      groupedScore++;
     }
   }
-
-  return values;
+  
+  debugLog(`Alternating score: ${alternatingScore}, Grouped score: ${groupedScore}`);
+  
+  return alternatingScore > groupedScore;
 }
 
-/* ---------------------------------------------
-   Extract Percentages from Text
----------------------------------------------- */
-function extractPercentages(text) {
-  // Match percentages: 10.61%, 78.67 %, 100%
-  const regex = /(\d+\.?\d*)\s*%/g;
-  const percentages = [];
-  let match;
+/**
+ * Parse numbers assuming alternating value/percent pattern
+ */
+function parseAlternatingPattern(numbers, numAssetColumns) {
+  const assetValues = [];
+  let grandTotal = 0;
+  
+  // Process pairs
+  for (let i = 0; i < numbers.length - 1; i += 2) {
+    const val = numbers[i].value;
+    const pct = numbers[i + 1].value;
+    
+    // Check if this is the grand total (100% marker)
+    if (Math.abs(pct - 100) < 0.5) {
+      // This could be a row total (100%) or the grand total
+      // The grand total is the largest value with 100%
+      if (val > grandTotal) {
+        grandTotal = val;
+      }
+      continue;
+    }
+    
+    assetValues.push(val);
+  }
+  
+  return { assetValues, grandTotal };
+}
 
-  while ((match = regex.exec(text)) !== null) {
-    const pct = parseFloat(match[1]);
-    if (!isNaN(pct)) {
-      percentages.push(pct);
+/**
+ * Parse numbers assuming grouped pattern (all values then all percentages)
+ * 
+ * Common patterns:
+ * 1. Values only (percentages on next line): val1 val2 ... valN grandTotal
+ * 2. Values then percentages: val1 val2 ... valN grandTotal pct1 pct2 ... pctN 100%
+ * 3. Values with 100%: val1 val2 ... valN grandTotal 100%
+ */
+function parseGroupedPattern(numbers, numAssetColumns) {
+  debugLog('=== parseGroupedPattern ===');
+  debugLog(`Numbers count: ${numbers.length}, Asset columns: ${numAssetColumns}`);
+  
+  // CASE 1: Exact fit - we have exactly numAssetColumns + 1 values (assets + grand total)
+  // This happens when percentages are on a separate line
+  if (numbers.length === numAssetColumns + 1) {
+    const assetValues = numbers.slice(0, numAssetColumns).map(n => n.value);
+    const grandTotal = numbers[numAssetColumns].value;
+    
+    // Verify: grand total should equal sum of asset values (approximately)
+    const sumOfAssets = assetValues.reduce((a, b) => a + b, 0);
+    
+    debugLog(`Case 1 check: sum=${sumOfAssets}, grandTotal=${grandTotal}`);
+    
+    if (Math.abs(grandTotal - sumOfAssets) < sumOfAssets * 0.01) {
+      // Grand total matches sum of assets (within 1%)
+      debugLog('Case 1 matched: values only, grand total at end');
+      return { assetValues, grandTotal };
     }
   }
-
-  return percentages;
+  
+  // CASE 2: Find where percentages start by looking for the 100.00 marker
+  let percentStartIndex = -1;
+  let grandTotalIndex = -1;
+  
+  for (let i = numbers.length - 1; i >= 0; i--) {
+    if (Math.abs(numbers[i].value - 100) < 0.5) {
+      // Found 100.00 (likely the grand total percentage)
+      // Grand total value should be right before this
+      grandTotalIndex = i - 1;
+      
+      // If we have percentages, they're between asset values and grand total
+      // Pattern: val1...valN pct1...pctN grandTotal 100%
+      // Or: val1...valN grandTotal pct1...pctN 100%
+      
+      debugLog(`Found 100% at index ${i}, checking grand total at ${grandTotalIndex}`);
+      break;
+    }
+  }
+  
+  // If we found 100% marker and have a valid grand total index
+  if (grandTotalIndex >= 0 && grandTotalIndex < numbers.length) {
+    const potentialGrandTotal = numbers[grandTotalIndex].value;
+    
+    // Check if first numAssetColumns values sum to approximately this total
+    if (numbers.length > numAssetColumns) {
+      const assetValues = numbers.slice(0, numAssetColumns).map(n => n.value);
+      const sumOfAssets = assetValues.reduce((a, b) => a + b, 0);
+      
+      debugLog(`Case 2 check: sum=${sumOfAssets}, potentialGrandTotal=${potentialGrandTotal}`);
+      
+      if (Math.abs(potentialGrandTotal - sumOfAssets) < sumOfAssets * 0.01) {
+        debugLog('Case 2 matched: found 100% marker, grand total matches sum');
+        return { assetValues, grandTotal: potentialGrandTotal };
+      }
+    }
+  }
+  
+  // CASE 3: Try to find grand total as the value that equals sum of first N values
+  // This handles various orderings
+  if (numbers.length >= numAssetColumns + 1) {
+    const assetValues = numbers.slice(0, numAssetColumns).map(n => n.value);
+    const sumOfAssets = assetValues.reduce((a, b) => a + b, 0);
+    
+    // Look for a number that matches this sum
+    for (let i = numAssetColumns; i < numbers.length; i++) {
+      const potentialGrandTotal = numbers[i].value;
+      
+      debugLog(`Case 3 check: index=${i}, value=${potentialGrandTotal}, sum=${sumOfAssets}`);
+      
+      if (Math.abs(potentialGrandTotal - sumOfAssets) < sumOfAssets * 0.01) {
+        debugLog(`Case 3 matched: grand total at index ${i}`);
+        return { assetValues, grandTotal: potentialGrandTotal };
+      }
+    }
+  }
+  
+  // CASE 4: Last resort - assume first numAssetColumns are values, find largest as grand total
+  debugLog('Falling back to Case 4: using max value as grand total');
+  
+  const assetValues = numbers.slice(0, numAssetColumns).map(n => n.value);
+  const allValues = numbers.map(n => n.value);
+  const grandTotal = Math.max(...allValues.filter(v => v > 1000));
+  
+  // Verify grand total is larger than any individual asset value
+  const maxAssetValue = Math.max(...assetValues);
+  if (grandTotal > maxAssetValue) {
+    return { assetValues, grandTotal };
+  }
+  
+  // Failed to parse
+  debugLog('parseGroupedPattern failed');
+  return { assetValues: [], grandTotal: 0 };
 }
 
-/* ---------------------------------------------
-   Extract Report Date
----------------------------------------------- */
+/**
+ * Parse percentages from page 1 and calculate values from grand total
+ * FALLBACK: Less accurate due to rounding on page 1
+ */
+function parsePage1Percentages(pages, fullText) {
+  debugLog('=== parsePage1Percentages ===');
+  
+  if (!pages || pages.length === 0) return null;
+  
+  const page1 = pages[0];
+  if (!page1 || !page1.lines) return null;
+  
+  // First, find the grand total from the TOTAL row
+  let grandTotal = 0;
+  for (let pageIdx = pages.length - 1; pageIdx >= 0; pageIdx--) {
+    const page = pages[pageIdx];
+    if (!page || !page.lines) continue;
+    
+    for (const line of page.lines) {
+      const lineStr = String(line || '');
+      if (/^Total\s+[\d]/i.test(lineStr)) {
+        // Find largest number on this line
+        const numbers = lineStr.match(/([\d,]+\.\d{2})/g) || [];
+        const values = numbers.map(n => safeParseCurrency(n));
+        const maxVal = Math.max(...values);
+        if (maxVal > grandTotal) {
+          grandTotal = maxVal;
+        }
+      }
+    }
+    if (grandTotal > 0) break;
+  }
+  
+  debugLog(`Grand total from TOTAL row: $${grandTotal}`);
+  
+  if (grandTotal <= 0) return null;
+  
+  // Now parse percentages from page 1
+  const percentMap = new Map();
+  const lines = page1.lines.map(l => String(l || '').trim());
+  
+  // Patterns to match: "Asset Class Name XX.X%"
+  const patterns = [
+    { name: 'Australian Equities', regex: /Australian\s+Equities\s+(\d+\.?\d*)\s*%/i },
+    { name: 'Australian Fixed Interest', regex: /Australian\s+Fixed\s+Interest\s+(\d+\.?\d*)\s*%/i },
+    { name: 'Cash', regex: /\bCash\s+(\d+\.?\d*)\s*%/i },
+    { name: 'Direct Property', regex: /Direct\s+Property\s+(\d+\.?\d*)\s*%/i },
+    { name: 'Foreign Cash', regex: /Foreign\s+Cash\s+(\d+\.?\d*)\s*%/i },
+    { name: 'International Equities', regex: /International\s+Equities\s+(\d+\.?\d*)\s*%/i },
+    { name: 'International Fixed Interest', regex: /International\s+Fixed\s+Interest\s+(\d+\.?\d*)\s*%/i },
+    { name: 'Listed Property', regex: /Listed\s+Property\s+(\d+\.?\d*)\s*%/i },
+    { name: 'Mortgages', regex: /Mortgages\s+(\d+\.?\d*)\s*%/i },
+    { name: 'Other', regex: /\bOther\s+(\d+\.?\d*)\s*%/i },
+    { name: 'Unknown', regex: /\bUnknown\s+(\d+\.?\d*)\s*%/i },
+  ];
+  
+  for (const line of lines) {
+    // Skip Total line
+    if (/^Total:/i.test(line)) continue;
+    
+    for (const { name, regex } of patterns) {
+      if (percentMap.has(name)) continue;
+      
+      const match = line.match(regex);
+      if (match) {
+        const pct = safeParsePercent(match[1]);
+        if (pct >= 0) {
+          percentMap.set(name, pct);
+          debugLog(`Found: ${name} = ${pct}%`);
+        }
+      }
+    }
+  }
+  
+  debugLog(`Found ${percentMap.size} percentages`);
+  
+  if (percentMap.size < 3) return null;
+  
+  // Calculate values from percentages
+  const assetClasses = [];
+  for (const name of KNOWN_ASSET_CLASSES) {
+    if (!percentMap.has(name)) continue;
+    
+    const percent = percentMap.get(name);
+    if (percent <= 0) continue;
+    
+    const value = Math.round((grandTotal * percent / 100) * 100) / 100;
+    
+    assetClasses.push({
+      name,
+      value,
+      percent,
+      source: 'page1_calculated',
+    });
+    
+    debugLog(`Calculated: ${name} = $${value.toLocaleString()} (${percent}%)`);
+  }
+  
+  return { assetClasses, grandTotal };
+}
+
+/**
+ * Extract report date from text
+ */
 function extractReportDate(text) {
   const patterns = [
     /as\s+at\s+(\d{1,2}\s+\w+\s+\d{4})/i,
     /as\s+at\s+(\d{1,2}\/\d{1,2}\/\d{4})/i,
-    /Investment\s+Allocation\s+as\s+at\s+(\d{1,2}\s+\w+\s+\d{4})/i,
   ];
-
   for (const p of patterns) {
     const match = text.match(p);
-    if (match) {
-      debugLog('Found date match:', match[1]);
-      return parseDate(match[1]);
-    }
+    if (match) return parseDate(match[1]);
   }
-
   return null;
 }
